@@ -1,7 +1,7 @@
 import json
 import os
+import re
 from pathlib import Path
-from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -37,6 +37,128 @@ M_IC = "IC"
 SOTA_GATE_TURNOVER_CAP = 0.50
 SOTA_GATE_MDD_TOLERANCE = 0.02
 SOTA_GATE_MIN_IC = 0.005
+
+# ---- feedback JSON schema (must match what each branch actually reads) ----
+FACTOR_FEEDBACK_REQUIRED_KEYS = {
+    "Observations",
+    "Feedback for Hypothesis",
+    "New Hypothesis",
+    "Reasoning",
+    "Replace Best Result",
+}
+FACTOR_FEEDBACK_BOOL_KEY = "Replace Best Result"
+MODEL_FEEDBACK_REQUIRED_KEYS = {
+    "Observations",
+    "Feedback for Hypothesis",
+    "New Hypothesis",
+    "Reasoning",
+    "Decision",
+}
+MODEL_FEEDBACK_BOOL_KEY = "Decision"
+FEEDBACK_THINKING_END_MARKERS = ("<｜end▁of▁thinking｜>", "</think>")
+FEEDBACK_BOOL_VALUES = {"yes", "no", "true", "false"}
+_CODE_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*\n?(.*?)\n?```$", re.DOTALL)
+
+
+def _strip_code_fence(text: str) -> str:
+    stripped = text.strip()
+    match = _CODE_FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _candidate_after_thinking(raw_response: str) -> str:
+    """Return the text after the LAST thinking-end marker (or the raw text if none)."""
+    last_end = -1
+    for marker in FEEDBACK_THINKING_END_MARKERS:
+        pos = raw_response.rfind(marker)
+        if pos >= 0:
+            last_end = max(last_end, pos + len(marker))
+    if last_end >= 0:
+        return raw_response[last_end:]
+    return raw_response
+
+
+def parse_and_validate_feedback_json(raw_response: str, required_keys: set[str], bool_key: str) -> dict:
+    """Strictly parse & validate the feedback JSON.
+
+    When a thinking-end marker exists, only the body AFTER the last marker is considered.
+    Draft objects inside the thinking chain are never accepted as a fallback: parse failure
+    raises ValueError so the caller can retry.
+    """
+    if not isinstance(raw_response, str) or not raw_response.strip():
+        raise ValueError("feedback_response is empty; expected a JSON object")
+
+    body = _strip_code_fence(_candidate_after_thinking(raw_response))
+    if not body:
+        raise ValueError("feedback JSON body after the thinking marker is empty")
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"failed to parse feedback JSON body: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"feedback JSON must be an object, got {type(parsed).__name__}")
+
+    missing = sorted(set(required_keys) - set(parsed.keys()))
+    if missing:
+        raise ValueError(f"feedback JSON missing required keys: {missing}")
+
+    for key in sorted(required_keys):
+        value = parsed[key]
+        if key == bool_key:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, str) and value.strip().lower() in FEEDBACK_BOOL_VALUES:
+                continue
+            raise ValueError(
+                f"feedback JSON key {key!r} must be a boolean intent "
+                f"(bool or one of {sorted(FEEDBACK_BOOL_VALUES)}), got {value!r}"
+            )
+        if not isinstance(value, str) or value.strip() == "":
+            raise ValueError(f"feedback JSON key {key!r} must be a non-empty string, got {value!r}")
+    return parsed
+
+
+def _call_feedback_llm_with_validation(
+    system_prompt: str,
+    user_prompt: str,
+    required_keys: set[str],
+    bool_key: str,
+    max_retries: int = 2,
+) -> dict:
+    """Call the LLM, strictly validate the feedback JSON, retry with a correction hint; fail fast.
+
+    ``json_mode=False`` is intentional.  If ``json_mode=True`` were used, ``base.py`` would
+    run its lenient ``JSONParser`` extraction (which happily returns a draft object found in
+    the middle of a thinking chain) and its own ``TypeAdapter`` check *before* we ever see
+    the text, and any JSON error raised there would be retried inside ``base.py``'s
+    ``max_retry=10`` loop.  By requesting raw output, this layer owns the whole contract:
+    thinking-tag stripping (``parse_and_validate_feedback_json``), strict schema validation,
+    and a bounded correction retry budget of ``1 + max_retries``.  Network/auth failures
+    raised by the backend still propagate untouched instead of being mistaken for bad JSON.
+    """
+    attempts = 1 + max(0, int(max_retries))
+    correction_suffix = ""
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            response = APIBackend().build_messages_and_create_chat_completion(
+                user_prompt=user_prompt + correction_suffix,
+                system_prompt=system_prompt,
+                json_mode=False,
+            )
+            return parse_and_validate_feedback_json(response, required_keys, bool_key)
+        except (ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+            logger.warning(f"Feedback JSON validation failed (attempt {attempt + 1}/{attempts}): {exc}")
+            correction_suffix = (
+                f"\n\n[CORRECTION REQUIRED] Your previous answer was rejected: {exc}. "
+                f"Return ONLY one valid JSON object containing ALL required keys {sorted(required_keys)} "
+                f"(the boolean key {bool_key!r} must be yes/no/true/false). "
+                "Do NOT repeat reasoning text, do NOT omit required keys, and do NOT output markdown."
+            )
+    raise ValueError(f"feedback JSON validation failed after {attempts} LLM attempt(s): {last_error}")
 
 
 def _to_metric_series(result) -> pd.Series:
@@ -330,23 +452,20 @@ class QlibFactorExperiment2Feedback(Experiment2Feedback):
             combined_result=combined_result,
         )
 
-        # Call the APIBackend to generate the response for hypothesis feedback
-        response = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt=usr_prompt,
+        # Call the LLM with strict JSON schema validation (retries on malformed output)
+        response_json = _call_feedback_llm_with_validation(
             system_prompt=sys_prompt,
-            json_mode=True,
-            json_target_type=Dict[str, str | bool | int],
+            user_prompt=usr_prompt,
+            required_keys=FACTOR_FEEDBACK_REQUIRED_KEYS,
+            bool_key=FACTOR_FEEDBACK_BOOL_KEY,
         )
 
-        # Parse the JSON response to extract the feedback
-        response_json = json.loads(response)
-
-        # Extract fields from JSON response
-        observations = response_json.get("Observations", "No observations provided")
-        hypothesis_evaluation = response_json.get("Feedback for Hypothesis", "No feedback provided")
-        new_hypothesis = response_json.get("New Hypothesis", "No new hypothesis provided")
-        reason = response_json.get("Reasoning", "No reasoning provided")
-        llm_decision = convert2bool(response_json.get("Replace Best Result", "no"))
+        # Extract fields from the validated JSON response
+        observations = response_json["Observations"]
+        hypothesis_evaluation = response_json["Feedback for Hypothesis"]
+        new_hypothesis = response_json["New Hypothesis"]
+        reason = response_json["Reasoning"]
+        llm_decision = convert2bool(response_json["Replace Best Result"])
 
         # Hard referee gate: never replace SOTA on reward-hacking signals
         gate_passed, gate_msg = evaluate_sota_gate(current_result, sota_result)
@@ -402,21 +521,18 @@ class QlibModelExperiment2Feedback(Experiment2Feedback):
             exp_result=select_important_metrics(exp.result) if exp.result is not None else "execution failed",
         )
 
-        # Single LLM call for hypothesis feedback
-        response = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt=user_prompt,
+        # Single validated LLM call for hypothesis feedback (retries on malformed output)
+        response_json_hypothesis = _call_feedback_llm_with_validation(
             system_prompt=sys_prompt,
-            json_mode=True,
-            json_target_type=Dict[str, str | bool | int],
+            user_prompt=user_prompt,
+            required_keys=MODEL_FEEDBACK_REQUIRED_KEYS,
+            bool_key=MODEL_FEEDBACK_BOOL_KEY,
         )
-
-        # Parse the JSON response to extract the feedback
-        response_json_hypothesis = json.loads(response)
-        observations = response_json_hypothesis.get("Observations", "No observations provided")
-        hypothesis_evaluation = response_json_hypothesis.get("Feedback for Hypothesis", "No feedback provided")
-        new_hypothesis = response_json_hypothesis.get("New Hypothesis", "No new hypothesis provided")
-        reason = response_json_hypothesis.get("Reasoning", "No reasoning provided")
-        llm_decision = convert2bool(response_json_hypothesis.get("Decision", "false"))
+        observations = response_json_hypothesis["Observations"]
+        hypothesis_evaluation = response_json_hypothesis["Feedback for Hypothesis"]
+        new_hypothesis = response_json_hypothesis["New Hypothesis"]
+        reason = response_json_hypothesis["Reasoning"]
+        llm_decision = convert2bool(response_json_hypothesis["Decision"])
 
         # Hard referee gate shared with the factor branch: no reward-hacking replacements
         gate_passed, gate_msg = evaluate_sota_gate(exp.result, sota_result)

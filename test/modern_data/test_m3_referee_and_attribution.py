@@ -15,6 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from rdagent.oai.backend import base as backend_base  # noqa: E402
+from rdagent.oai.backend.base import APIBackend  # noqa: E402
 from rdagent.scenarios.qlib.developer import feedback as feedback_mod  # noqa: E402
 from rdagent.scenarios.qlib.developer.feedback import (  # noqa: E402
     M_ARR,
@@ -22,9 +24,13 @@ from rdagent.scenarios.qlib.developer.feedback import (  # noqa: E402
     M_IR,
     M_MDD,
     M_TURNOVER,
+    FACTOR_FEEDBACK_BOOL_KEY,
+    FACTOR_FEEDBACK_REQUIRED_KEYS,
     QlibModelExperiment2Feedback,
+    _call_feedback_llm_with_validation,
     evaluate_sota_gate,
     extract_drawdown_event_context,
+    parse_and_validate_feedback_json,
     process_results,
 )
 from rdagent.scenarios.qlib.developer.factor_runner import QlibFactorRunner  # noqa: E402
@@ -556,3 +562,186 @@ def test_n_drop_zero_template_rendering() -> None:
         out = _render(name, n_drop=0)
         assert "topk: 50\n" in out
         assert "n_drop: 0\n" in out
+
+
+def _valid_factor_json() -> dict:
+    return {
+        "Observations": "obs",
+        "Feedback for Hypothesis": "eval",
+        "New Hypothesis": "next hyp",
+        "Reasoning": "why",
+        "Replace Best Result": "no",
+    }
+
+
+def test_feedback_json_rejects_thinking_tag_corruption() -> None:
+    """Reproduce the real incident: thinking chain with a corrupted 4-key draft +
+    <｜end▁of▁thinking｜> + broken tail must raise (never accept the dirty draft)."""
+    draft = {
+        "Observations": "draft obs",
+        "Feedback for Hypothesis": "draft eval",
+        "New Hypothesis": "draft hyp",
+        ") implied price level vs. close: IMPLIED_PX_GAP_20D = mean_20(...)": "tail",
+    }
+    raw = (
+        "Let me draft the answer. "
+        + json.dumps(draft)
+        + "\nNote: I should keep the JSON clean. Output.<｜end▁of▁thinking｜>"
+        + '{"  :\n\n\n"Observations: , : : "}'
+    )
+    with pytest.raises(ValueError):
+        parse_and_validate_feedback_json(raw, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+
+    # even a syntactically-valid 5-key object inside the thinking chain must NOT be trusted
+    thinking_only = json.dumps(_valid_factor_json()) + "\n</think>\n{broken json"
+    with pytest.raises(ValueError):
+        parse_and_validate_feedback_json(thinking_only, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+
+    # missing keys / empty text / bad bool intent are also rejected
+    incomplete = json.dumps({"Observations": "o", "Feedback for Hypothesis": "e", "New Hypothesis": "n"})
+    with pytest.raises(ValueError, match="missing required keys"):
+        parse_and_validate_feedback_json(incomplete, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+    bad_bool = json.dumps(dict(_valid_factor_json(), **{"Replace Best Result": "maybe"}))
+    with pytest.raises(ValueError, match="boolean intent"):
+        parse_and_validate_feedback_json(bad_bool, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+    empty_text = json.dumps(dict(_valid_factor_json(), Observations="   "))
+    with pytest.raises(ValueError, match="non-empty string"):
+        parse_and_validate_feedback_json(empty_text, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+
+
+def test_feedback_json_accepts_clean_after_thinking_tag() -> None:
+    clean = json.dumps(_valid_factor_json())
+    thinking_prefix = "Lots of reasoning... draft: " + json.dumps({"Observations": "dirty draft"}) + "\n"
+    raw = thinking_prefix + "<｜end▁of▁thinking｜>\n" + clean
+    parsed = parse_and_validate_feedback_json(raw, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+    assert parsed["Observations"] == "obs"
+    assert parsed["Replace Best Result"] == "no"
+
+    # same for a </think> marker with a fenced json block
+    raw_fenced = thinking_prefix + "</think>\n```json\n" + clean + "\n```"
+    parsed_fenced = parse_and_validate_feedback_json(raw_fenced, FACTOR_FEEDBACK_REQUIRED_KEYS, FACTOR_FEEDBACK_BOOL_KEY)
+    assert parsed_fenced == json.loads(clean)
+
+
+def test_feedback_llm_retries_on_missing_keys_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = json.dumps({"Observations": "o", "Feedback for Hypothesis": "e", "New Hypothesis": "n"})
+    good = json.dumps(dict(_valid_factor_json(), **{"Replace Best Result": "yes"}))
+    responses = [bad, good]
+    calls: list[dict] = []
+
+    class _Backend:
+        def build_messages_and_create_chat_completion(self, **kwargs):
+            calls.append(kwargs)
+            return responses[len(calls) - 1]
+
+    monkeypatch.setattr(feedback_mod, "APIBackend", _Backend)
+
+    out = _call_feedback_llm_with_validation(
+        system_prompt="sys", user_prompt="user", required_keys=FACTOR_FEEDBACK_REQUIRED_KEYS, bool_key=FACTOR_FEEDBACK_BOOL_KEY
+    )
+    assert len(calls) == 2, f"expected 2 LLM calls (1 retry), got {len(calls)}"
+    assert out["Reasoning"] == "why"
+    assert out["Replace Best Result"] == "yes"
+    # retry prompt carries the correction instruction
+    assert "CORRECTION REQUIRED" in calls[1]["user_prompt"]
+    assert "CORRECTION REQUIRED" not in calls[0]["user_prompt"]
+
+
+def test_feedback_llm_fail_fast_after_retry_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    broken = 'draft thinking <｜end▁of▁thinking｜>{"  :\n\n\n"Observations: , : : "}'
+    calls: list[dict] = []
+
+    class _Backend:
+        def build_messages_and_create_chat_completion(self, **kwargs):
+            calls.append(kwargs)
+            return broken
+
+    monkeypatch.setattr(feedback_mod, "APIBackend", _Backend)
+
+    with pytest.raises(ValueError):
+        _call_feedback_llm_with_validation(
+            system_prompt="sys", user_prompt="user", required_keys=FACTOR_FEEDBACK_REQUIRED_KEYS,
+            bool_key=FACTOR_FEEDBACK_BOOL_KEY, max_retries=2,
+        )
+    assert len(calls) == 3, f"expected 3 LLM calls (1 + max_retries=2), got {len(calls)}"
+
+
+class _RealChainBackend(APIBackend):
+    """Concrete APIBackend reusing the REAL base.py chat-completion chain.
+
+    Only the innermost `_create_chat_completion_inner_function` is stubbed so the whole
+    `build_messages_and_create_chat_completion -> _try_create_chat_completion_or_embedding
+    -> _create_chat_completion_auto_continue` path is exercised.
+    """
+
+    def __init__(self, responses: list[str], call_log: list[str]):
+        super().__init__(
+            use_chat_cache=False,
+            dump_chat_cache=False,
+            use_embedding_cache=False,
+            dump_embedding_cache=False,
+        )
+        self._responses = list(responses)
+        self._call_log = call_log
+
+    def _create_chat_completion_inner_function(self, *args, **kwargs):
+        idx = min(len(self._call_log), len(self._responses) - 1)
+        self._call_log.append(self._responses[idx])
+        return self._responses[idx], "stop"
+
+    def _create_embedding_inner_function(self, input_content_list):  # pragma: no cover - unused
+        return [[0.0] for _ in input_content_list]
+
+    def supports_response_schema(self):
+        return False
+
+    def _calculate_token_from_messages(self, messages):
+        return 1
+
+
+def test_real_backend_chain_does_not_extract_thinking_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    draft_then_broken = (
+        '{"Observations":"draft","Feedback for Hypothesis":"d","New Hypothesis":"d",'
+        '"Reasoning":"d","Replace Best Result":"yes"}'
+        '<｜end▁of▁thinking｜>{"broken":'
+    )
+    clean_after_thinking = (
+        "thought...<｜end▁of▁thinking｜>"
+        '{"Observations":"ok","Feedback for Hypothesis":"ok","New Hypothesis":"ok",'
+        '"Reasoning":"ok","Replace Best Result":"no"}'
+    )
+    call_log: list[str] = []
+    monkeypatch.setattr(
+        feedback_mod, "APIBackend", lambda: _RealChainBackend([draft_then_broken, clean_after_thinking], call_log)
+    )
+    monkeypatch.setattr(backend_base.logger, "log_object", lambda *a, **k: None)
+
+    out = _call_feedback_llm_with_validation(
+        system_prompt="sys",
+        user_prompt="user",
+        required_keys=FACTOR_FEEDBACK_REQUIRED_KEYS,
+        bool_key=FACTOR_FEEDBACK_BOOL_KEY,
+    )
+    # the valid 5-key object hidden in the thinking chain must NOT be extracted by base.py
+    assert out["Observations"] == "ok"
+    assert out["Replace Best Result"] == "no"
+    assert len(call_log) == 2, f"inner function must be called exactly twice, got {len(call_log)}"
+
+
+def test_real_backend_chain_enforces_exact_retry_budget_on_malformed_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_log: list[str] = []
+    monkeypatch.setattr(feedback_mod, "APIBackend", lambda: _RealChainBackend(["not a json"] * 10, call_log))
+    monkeypatch.setattr(backend_base.logger, "log_object", lambda *a, **k: None)
+
+    with pytest.raises(ValueError):
+        _call_feedback_llm_with_validation(
+            system_prompt="sys",
+            user_prompt="user",
+            required_keys=FACTOR_FEEDBACK_REQUIRED_KEYS,
+            bool_key=FACTOR_FEEDBACK_BOOL_KEY,
+            max_retries=2,
+        )
+    # 1 + max_retries == 3; base.py's internal max_retry=10 loop must not be triggered
+    assert len(call_log) == 3, f"expected exactly 3 inner calls, got {len(call_log)}"
