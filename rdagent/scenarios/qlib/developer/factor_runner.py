@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -44,9 +45,9 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
         return res
 
     def deduplicate_new_factors(self, SOTA_feature: pd.DataFrame, new_feature: pd.DataFrame) -> pd.DataFrame:
-        # calculate the IC between each column of SOTA_feature and new_feature
-        # if the IC is larger than a threshold, remove the new_feature column
-        # return the new_feature
+        # calculate |corr| between each column of SOTA_feature and new_feature;
+        # drop any new feature whose max |corr| against the SOTA library exceeds the threshold.
+        threshold = float(os.environ.get("QLIB_FACTOR_DEDUP_THRESHOLD", "0.75"))
 
         concat_feature = pd.concat([SOTA_feature, new_feature], axis=1)
         IC_max = (
@@ -54,11 +55,12 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             .parallel_apply(
                 lambda x: self.calculate_information_coefficient(x, SOTA_feature.shape[1], new_feature.shape[1])
             )
+            .abs()
             .mean()
         )
         IC_max.index = pd.MultiIndex.from_product([range(SOTA_feature.shape[1]), range(new_feature.shape[1])])
         IC_max = IC_max.unstack().max(axis=0)
-        return new_feature.iloc[:, IC_max[IC_max < 0.99].index]
+        return new_feature.iloc[:, IC_max[IC_max < threshold].index]
 
     @cache_with_pickle(CachedRunner.get_cache_key, CachedRunner.assign_cached_result)
     def develop(self, exp: QlibFactorExperiment) -> QlibFactorExperiment:

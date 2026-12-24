@@ -1,5 +1,5 @@
 qlib_init:
-    provider_uri: "~/.qlib/qlib_data/cn_data"
+    provider_uri: {{ qlib_provider_uri | default("~/.qlib/qlib_data/cn_data", true) }}
     region: cn
 
 market: &market csi300
@@ -38,8 +38,8 @@ port_analysis_config: &port_analysis_config
         module_path: qlib.contrib.strategy
         kwargs:
             signal: <PRED>
-            topk: 50
-            n_drop: 5
+            topk: {{ topk if (topk is defined and topk != "") else 50 }}
+            n_drop: {{ n_drop if (n_drop is defined and n_drop != "") else 5 }}
     backtest:
         start_time: {{ test_start | default("2017-01-01", true) }}
         end_time: {{ test_end | default("null", true) }}

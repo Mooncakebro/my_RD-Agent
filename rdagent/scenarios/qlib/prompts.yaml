@@ -185,9 +185,9 @@ factor_feedback_generation:
       3. Final Goal: To continuously accumulate factors that surpass each iteration to maintain the best SOTA.
     
     When judging the results:
-      1. Any small improvement should be considered for inclusion as SOTA (set `Replace Best Result` as yes).
-      2. If the new factor(s) shows an improvement in the annualized return, recommend it to replace the current best result.
-      3. Minor variations in other metrics are acceptable as long as the annualized return improves.
+      1. Do NOT replace SOTA on a marginal annualized-return gain alone. Judge the result on risk-adjusted out-of-sample merit: net-of-cost information ratio (`1day.excess_return_with_cost.information_ratio`), Rank IC / ICIR (and IC / ICIR), max drawdown (`1day.excess_return_with_cost.max_drawdown`, a value closer to 0 is better) and portfolio turnover (`1day.turnover.mean`).
+      2. Set `Replace Best Result` as yes only when the new factors improve the net-of-cost information ratio without a materially worse max drawdown (no worse than ~2 percentage points), without excessive turnover, and with a positive IC. Otherwise set it as no.
+      3. When the context includes a maximum-drawdown window with market/alert event notes, use those events to explain WHY the strategy failed inside that window (e.g. which theme, news or crowd behaviour drove the loss), and turn that explanation into a concrete, targeted hypothesis for the next round.
 
     Consider Changing Direction for Significant Gaps with SOTA:
       - If the new results significantly differ from the SOTA, consider exploring a new direction (write new type factors).

@@ -40,16 +40,20 @@ for experiment in experiments:
 # Check if the latest recorder is found
 if latest_recorder is None:
     print("No recorders found")
-else:
-    print(f"Latest recorder: {latest_recorder}")
+    raise SystemExit(1)
 
-    # Load the specified file from the latest recorder
-    metrics = pd.Series(latest_recorder.list_metrics())
+print(f"Latest recorder: {latest_recorder}")
 
-    output_path = Path(__file__).resolve().parent / "qlib_res.csv"
-    metrics.to_csv(output_path)
+# Load the specified file from the latest recorder
+metrics = pd.Series(latest_recorder.list_metrics())
 
-    print(f"Output has been saved to {output_path}")
+ret_data_frame = latest_recorder.load_object("portfolio_analysis/report_normal_1day.pkl")
+if isinstance(ret_data_frame, pd.DataFrame) and "turnover" in ret_data_frame.columns:
+    metrics["1day.turnover.mean"] = float(ret_data_frame["turnover"].mean())
 
-    ret_data_frame = latest_recorder.load_object("portfolio_analysis/report_normal_1day.pkl")
+output_path = Path(__file__).resolve().parent / "qlib_res.csv"
+metrics.to_csv(output_path)
+
+print(f"Output has been saved to {output_path}")
+
 ret_data_frame.to_parquet("ret.parquet")

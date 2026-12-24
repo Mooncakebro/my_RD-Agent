@@ -1,7 +1,9 @@
 import json
+import os
 from pathlib import Path
 from typing import Dict
 
+import numpy as np
 import pandas as pd
 
 from rdagent.core.experiment import Experiment
@@ -16,9 +18,49 @@ DIRNAME = Path(__file__).absolute().resolve().parent
 
 IMPORTANT_METRICS = [
     "IC",
+    "ICIR",
+    "Rank IC",
+    "Rank ICIR",
     "1day.excess_return_with_cost.annualized_return",
+    "1day.excess_return_with_cost.information_ratio",
     "1day.excess_return_with_cost.max_drawdown",
+    "1day.turnover.mean",
 ]
+
+DEFAULT_EVENT_DIGEST_PATH = "git_ignore_folder/modern_factor_data/daily_event_digest.parquet"
+M_ARR = "1day.excess_return_with_cost.annualized_return"
+M_MDD = "1day.excess_return_with_cost.max_drawdown"
+M_IR = "1day.excess_return_with_cost.information_ratio"
+M_TURNOVER = "1day.turnover.mean"
+M_IC = "IC"
+
+SOTA_GATE_TURNOVER_CAP = 0.50
+SOTA_GATE_MDD_TOLERANCE = 0.02
+SOTA_GATE_MIN_IC = 0.005
+
+
+def _to_metric_series(result) -> pd.Series:
+    """Normalize a metric container (Series/DataFrame/dict/None) to a float Series."""
+    if result is None:
+        return pd.Series(dtype="float64")
+    if isinstance(result, pd.DataFrame):
+        series = result.iloc[:, 0] if result.shape[1] > 0 else pd.Series(dtype="float64")
+    else:
+        series = pd.Series(result)
+    if series.empty:
+        return pd.Series(dtype="float64")
+    return pd.to_numeric(series, errors="coerce")
+
+
+def select_important_metrics(result) -> pd.Series | None:
+    """Safe replacement for `.loc[IMPORTANT_METRICS]`: keeps only metrics actually present."""
+    if result is None:
+        return None
+    series = _to_metric_series(result)
+    available = [m for m in IMPORTANT_METRICS if m in series.index]
+    if not available:
+        return series
+    return series.loc[available]
 
 
 def process_results(current_result, sota_result):
@@ -31,24 +73,216 @@ def process_results(current_result, sota_result):
     sota_df.index.name = "metric"
 
     # Rename the value column to reflect the result type
-    current_df.rename(columns={"0": "Current Result"}, inplace=True)
-    sota_df.rename(columns={"0": "SOTA Result"}, inplace=True)
+    if current_df.shape[1] > 0:
+        current_df = current_df.rename(columns={current_df.columns[0]: "Current Result"})
+    if sota_df.shape[1] > 0:
+        sota_df = sota_df.rename(columns={sota_df.columns[0]: "SOTA Result"})
 
     # Combine the dataframes on the Metric index
     combined_df = pd.concat([current_df, sota_df], axis=1)
 
-    # Filter the combined DataFrame to retain only the important metrics
-    filtered_combined_df = combined_df.loc[IMPORTANT_METRICS]
+    # Only keep metrics present in BOTH results (keeps legacy 3-metric results working)
+    available_metrics = [m for m in IMPORTANT_METRICS if m in current_df.index and m in sota_df.index]
+    if not available_metrics:
+        return ""
+    filtered_combined_df = combined_df.loc[available_metrics]
 
-    def format_filtered_combined_df(filtered_combined_df: pd.DataFrame) -> str:
-        results = []
-        for metric, row in filtered_combined_df.iterrows():
-            current = row["Current Result"]
-            sota = row["SOTA Result"]
-            results.append(f"{metric} of Current Result is {current:.6f}, of SOTA Result is {sota:.6f}")
-        return "; ".join(results)
+    results = []
+    for metric, row in filtered_combined_df.iterrows():
+        current = float(row["Current Result"])
+        sota = float(row["SOTA Result"])
+        results.append(f"{metric} of Current Result is {current:.6f}, of SOTA Result is {sota:.6f}")
+    return "; ".join(results)
 
-    return format_filtered_combined_df(filtered_combined_df)
+
+def _get_finite(result: pd.Series, key: str) -> tuple[bool, float | None]:
+    """Return (exists, finite_value). exists=True with val=None means present but not finite."""
+    if key not in result.index:
+        return False, None
+    raw = result.loc[key]
+    if isinstance(raw, pd.Series):
+        raw = raw.iloc[-1] if len(raw) > 0 else None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return True, None
+    if not np.isfinite(val):
+        return True, None
+    return True, val
+
+
+def evaluate_sota_gate(current_result, sota_result) -> tuple[bool, str]:
+    """Fail-closed referee gate that blocks reward-hacking replacements of the SOTA result."""
+    if os.environ.get("QLIB_STRICT_SOTA_GATE", "true").strip().lower() != "true":
+        return True, "gate_disabled"
+
+    cur = _to_metric_series(current_result)
+    sota = _to_metric_series(sota_result)
+    if cur.empty or sota.empty:
+        return False, "missing_result"
+
+    # ---- required metric 1: max drawdown (both sides, finite, non-positive) ----
+    cur_mdd_exists, cur_mdd = _get_finite(cur, M_MDD)
+    sota_mdd_exists, sota_mdd = _get_finite(sota, M_MDD)
+    if not (cur_mdd_exists and sota_mdd_exists):
+        return False, f"max_drawdown_missing(cur={cur_mdd_exists},sota={sota_mdd_exists})"
+    if cur_mdd is None or sota_mdd is None:
+        return False, "max_drawdown_non_finite"
+    if cur_mdd > 0 or sota_mdd > 0:
+        return False, f"max_drawdown_positive(cur={cur_mdd:.4f},sota={sota_mdd:.4f})"
+    if cur_mdd < sota_mdd - SOTA_GATE_MDD_TOLERANCE:
+        return False, (
+            f"max_drawdown_worsened({cur_mdd:.4f} < {sota_mdd:.4f} - {SOTA_GATE_MDD_TOLERANCE:.2f})"
+        )
+
+    # ---- required metric 2: IC must be finite and strictly positive enough ----
+    cur_ic_exists, cur_ic = _get_finite(cur, M_IC)
+    if not cur_ic_exists:
+        return False, "ic_missing"
+    if cur_ic is None:
+        return False, "ic_non_finite"
+    if cur_ic <= SOTA_GATE_MIN_IC:
+        return False, f"ic_too_low({cur_ic:.4f} <= {SOTA_GATE_MIN_IC:.3f})"
+
+    # ---- core return/risk metric: information ratio, legacy fallback to ARR ----
+    cur_ir_exists, cur_ir = _get_finite(cur, M_IR)
+    sota_ir_exists, sota_ir = _get_finite(sota, M_IR)
+    if cur_ir_exists or sota_ir_exists:
+        if not (cur_ir_exists and sota_ir_exists):
+            return False, f"information_ratio_missing(cur={cur_ir_exists},sota={sota_ir_exists})"
+        if cur_ir is None or sota_ir is None:
+            return False, "information_ratio_non_finite"
+        if cur_ir <= sota_ir:
+            return False, f"information_ratio_not_improved({cur_ir:.4f} <= {sota_ir:.4f})"
+    else:
+        # legacy 3-metric results: explicit degraded rule, never silently pass
+        cur_arr_exists, cur_arr = _get_finite(cur, M_ARR)
+        sota_arr_exists, sota_arr = _get_finite(sota, M_ARR)
+        if not (cur_arr_exists and sota_arr_exists):
+            return False, f"legacy_annualized_return_missing(cur={cur_arr_exists},sota={sota_arr_exists})"
+        if cur_arr is None or sota_arr is None:
+            return False, "legacy_annualized_return_non_finite"
+        if cur_arr <= sota_arr:
+            return False, f"legacy_annualized_return_not_improved({cur_arr:.4f} <= {sota_arr:.4f})"
+
+    # ---- optional turnover: must be finite and inside [0.0, 0.50] ----
+    if M_TURNOVER in cur.index:
+        _, cur_turnover = _get_finite(cur, M_TURNOVER)
+        if cur_turnover is None:
+            return False, "turnover_non_finite"
+        if cur_turnover < 0.0 or cur_turnover > SOTA_GATE_TURNOVER_CAP:
+            return False, f"turnover_out_of_range({cur_turnover:.4f} not in [0.0, {SOTA_GATE_TURNOVER_CAP:.2f}])"
+
+    return True, "passed"
+
+
+def _normalize_trade_date(value) -> str | None:
+    """Parse a trade date to a Shanghai 'YYYY-MM-DD' string; None when invalid."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, float) and pd.isna(value):
+            return None
+        ts = pd.Timestamp(value)
+    except Exception:  # noqa: BLE001
+        return None
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Shanghai").tz_localize(None)
+    return ts.strftime("%Y-%m-%d")
+
+
+def _extract_drawdown_event_context_impl(workspace_path, digest_path, max_events: int) -> str:
+    ret_path = Path(workspace_path) / "ret.parquet"
+    if not ret_path.exists():
+        return ""
+    df = pd.read_parquet(ret_path)
+    if df is None or len(df) == 0 or not {"return", "bench", "cost"}.issubset(df.columns):
+        return ""
+
+    # ---- index hygiene: parseable, tz-normalized to Shanghai, unique, sorted dates ----
+    try:
+        parsed_index = pd.to_datetime(df.index, errors="coerce")
+    except Exception:  # noqa: BLE001
+        return ""
+    if parsed_index.isna().any():
+        return ""
+    if getattr(parsed_index, "tz", None) is not None:
+        parsed_index = parsed_index.tz_convert("Asia/Shanghai").tz_localize(None)
+    parsed_index = parsed_index.normalize()
+    if parsed_index.has_duplicates:
+        return ""
+
+    frame = df.copy()
+    frame.index = parsed_index
+    frame = frame.sort_index()
+    for col in ("return", "bench", "cost"):
+        vals = pd.to_numeric(frame[col], errors="coerce")
+        arr = vals.to_numpy(dtype="float64")
+        if vals.isna().any() or not np.isfinite(arr).all():
+            return ""
+        frame[col] = vals.astype("float64")
+
+    # ---- qlib risk_analysis(mode="sum") convention: arithmetic accumulation ----
+    excess = frame["return"] - frame["bench"] - frame["cost"]
+    if not np.isfinite(excess.to_numpy(dtype="float64")).all():
+        return ""
+    cum = excess.cumsum()
+    running_max = cum.cummax()
+    dd = cum - running_max
+    dd_end = dd.idxmin()
+    max_dd = float(dd.loc[dd_end])
+    if not np.isfinite(max_dd) or max_dd >= 0:
+        return ""
+    dd_start = cum.loc[:dd_end].idxmax()
+    dd_start_str = dd_start.strftime("%Y-%m-%d")
+    dd_end_str = dd_end.strftime("%Y-%m-%d")
+
+    header = (
+        f"Max drawdown window: {dd_start_str} ~ {dd_end_str}, drawdown={max_dd:.4f} "
+        "(net excess return incl. cost, qlib risk_analysis sum mode)."
+    )
+
+    if digest_path is None:
+        digest_path = os.environ.get("MODERN_EVENT_DIGEST_PATH", DEFAULT_EVENT_DIGEST_PATH)
+    digest_file = Path(digest_path)
+    if not digest_file.exists():
+        return header
+    try:
+        digest = pd.read_parquet(digest_file)
+    except Exception:  # noqa: BLE001
+        return header
+    if digest is None or len(digest) == 0 or "trade_date" not in digest.columns:
+        return header
+
+    digest = digest.copy()
+    digest["trade_date_str"] = [_normalize_trade_date(v) for v in digest["trade_date"]]
+    digest = digest[digest["trade_date_str"].notna()]
+    if digest.empty:
+        return header
+    window = digest[
+        (digest["trade_date_str"] >= dd_start_str) & (digest["trade_date_str"] <= dd_end_str)
+    ].head(max_events)
+    if window.empty:
+        return header + " No alert/market events were recorded inside the drawdown window."
+
+    lines = [header, "Market/alert events inside the drawdown window:"]
+    for row in window.itertuples(index=False):
+        source = getattr(row, "source", "")
+        title = getattr(row, "title", "")
+        summary = str(getattr(row, "summary", ""))[:200]
+        trade_date = getattr(row, "trade_date_str", "")
+        lines.append(f"- {trade_date} [{source}] {title}: {summary}")
+    return "\n".join(lines)
+
+
+def extract_drawdown_event_context(workspace_path, digest_path=None, max_events: int = 5) -> str:
+    """Safe wrapper: any malformed input degrades to "" instead of breaking feedback."""
+    try:
+        return _extract_drawdown_event_context_impl(workspace_path, digest_path, max_events)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 class QlibFactorExperiment2Feedback(Experiment2Feedback):
@@ -73,6 +307,11 @@ class QlibFactorExperiment2Feedback(Experiment2Feedback):
 
         # Process the results to filter important metrics
         combined_result = process_results(current_result, sota_result)
+
+        # Append the max-drawdown window + events context for attribution analysis
+        dd_context = extract_drawdown_event_context(exp.experiment_workspace.workspace_path)
+        if dd_context:
+            combined_result = f"{combined_result}\n\n{dd_context}" if combined_result else dd_context
 
         # Generate the system prompt
         if isinstance(self.scen, QlibQuantScenario):
@@ -107,7 +346,13 @@ class QlibFactorExperiment2Feedback(Experiment2Feedback):
         hypothesis_evaluation = response_json.get("Feedback for Hypothesis", "No feedback provided")
         new_hypothesis = response_json.get("New Hypothesis", "No new hypothesis provided")
         reason = response_json.get("Reasoning", "No reasoning provided")
-        decision = convert2bool(response_json.get("Replace Best Result", "no"))
+        llm_decision = convert2bool(response_json.get("Replace Best Result", "no"))
+
+        # Hard referee gate: never replace SOTA on reward-hacking signals
+        gate_passed, gate_msg = evaluate_sota_gate(current_result, sota_result)
+        decision = bool(llm_decision and gate_passed)
+        if not gate_passed:
+            reason = f"{reason} [SOTA Gate Blocked: {gate_msg}]"
 
         return HypothesisFeedback(
             observations=observations,
@@ -146,17 +391,18 @@ class QlibModelExperiment2Feedback(Experiment2Feedback):
 
         # Generate the user prompt
         SOTA_hypothesis, SOTA_experiment = trace.get_sota_hypothesis_and_experiment()
+        sota_result = SOTA_experiment.result if SOTA_hypothesis else None
         user_prompt = T("scenarios.qlib.prompts:model_feedback_generation.user").r(
             sota_hypothesis=SOTA_hypothesis,
             sota_task=SOTA_experiment.sub_tasks[0].get_task_information() if SOTA_hypothesis else None,
             sota_code=SOTA_experiment.sub_workspace_list[0].file_dict.get("model.py") if SOTA_hypothesis else None,
-            sota_result=SOTA_experiment.result.loc[IMPORTANT_METRICS] if SOTA_hypothesis else None,
+            sota_result=select_important_metrics(sota_result) if SOTA_hypothesis else None,
             hypothesis=hypothesis,
             exp=exp,
-            exp_result=exp.result.loc[IMPORTANT_METRICS] if exp.result is not None else "execution failed",
+            exp_result=select_important_metrics(exp.result) if exp.result is not None else "execution failed",
         )
 
-        # Call the APIBackend to generate the response for hypothesis feedback
+        # Single LLM call for hypothesis feedback
         response = APIBackend().build_messages_and_create_chat_completion(
             user_prompt=user_prompt,
             system_prompt=sys_prompt,
@@ -166,21 +412,22 @@ class QlibModelExperiment2Feedback(Experiment2Feedback):
 
         # Parse the JSON response to extract the feedback
         response_json_hypothesis = json.loads(response)
+        observations = response_json_hypothesis.get("Observations", "No observations provided")
+        hypothesis_evaluation = response_json_hypothesis.get("Feedback for Hypothesis", "No feedback provided")
+        new_hypothesis = response_json_hypothesis.get("New Hypothesis", "No new hypothesis provided")
+        reason = response_json_hypothesis.get("Reasoning", "No reasoning provided")
+        llm_decision = convert2bool(response_json_hypothesis.get("Decision", "false"))
 
-        # Call the APIBackend to generate the response for hypothesis feedback
-        response_hypothesis = APIBackend().build_messages_and_create_chat_completion(
-            user_prompt=user_prompt,
-            system_prompt=sys_prompt,
-            json_mode=True,
-            json_target_type=Dict[str, str | bool | int],
-        )
+        # Hard referee gate shared with the factor branch: no reward-hacking replacements
+        gate_passed, gate_msg = evaluate_sota_gate(exp.result, sota_result)
+        decision = bool(llm_decision and gate_passed)
+        if not gate_passed:
+            reason = f"{reason} [SOTA Gate Blocked: {gate_msg}]"
 
-        # Parse the JSON response to extract the feedback
-        response_json_hypothesis = json.loads(response_hypothesis)
         return HypothesisFeedback(
-            observations=response_json_hypothesis.get("Observations", "No observations provided"),
-            hypothesis_evaluation=response_json_hypothesis.get("Feedback for Hypothesis", "No feedback provided"),
-            new_hypothesis=response_json_hypothesis.get("New Hypothesis", "No new hypothesis provided"),
-            reason=response_json_hypothesis.get("Reasoning", "No reasoning provided"),
-            decision=convert2bool(response_json_hypothesis.get("Decision", "false")),
+            observations=observations,
+            hypothesis_evaluation=hypothesis_evaluation,
+            new_hypothesis=new_hypothesis,
+            reason=reason,
+            decision=decision,
         )
