@@ -18,6 +18,7 @@ from rdagent.log import LogColors
 from rdagent.log import rdagent_logger as logger
 from rdagent.oai.backend.base import APIBackend
 from rdagent.oai.llm_conf import LLMSettings
+from rdagent.oai.utils.embedding import truncate_content_list
 
 
 # NOTE: Patching! Otherwise, the exception will call the constructor and with following error:
@@ -74,6 +75,7 @@ class LiteLLMAPIBackend(APIBackend):
         """
         model_name = LITELLM_SETTINGS.embedding_model
         logger.info(f"{LogColors.GREEN}Using emb model{LogColors.END} {model_name}", tag="debug_litellm_emb")
+        input_content_list = truncate_content_list(input_content_list, model_name)
         if LITELLM_SETTINGS.log_llm_chat_content:
             logger.info(
                 f"{LogColors.MAGENTA}Creating embedding{LogColors.END} for: {input_content_list}",
