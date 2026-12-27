@@ -23,6 +23,20 @@ DIRNAME_local = Path.cwd()
 # TODO: supporting multiprocessing and keep previous results
 
 
+
+def _env_flag(raw: str | None, default: bool) -> bool:
+    """Parse a boolean env toggle; unset/invalid values fall back to `default`."""
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    logger.warning(f"invalid boolean env toggle value {raw!r}; falling back to {default}")
+    return default
+
+
 class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
     """
     Docker run
@@ -45,19 +59,33 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
         return res
 
     def deduplicate_new_factors(self, SOTA_feature: pd.DataFrame, new_feature: pd.DataFrame) -> pd.DataFrame:
-        # calculate |corr| between each column of SOTA_feature and new_feature;
-        # drop any new feature whose max |corr| against the SOTA library exceeds the threshold.
-        threshold = float(os.environ.get("QLIB_FACTOR_DEDUP_THRESHOLD", "0.75"))
+        """Drop new factors whose correlation against the SOTA library exceeds the threshold.
+
+        Environment toggles (Ours defaults, backward compatible with the legacy env names):
+        - ``RDAGENT_DEDUP_USE_ABS`` (default ``"1"``): apply ``abs(corr)``; ``"0"`` restores the
+          original signed correlation behaviour.
+        - ``RDAGENT_DEDUP_THRESHOLD`` (default ``"0.75"``), falling back to the legacy
+          ``QLIB_FACTOR_DEDUP_THRESHOLD`` when unset.  Invalid values fall back with a warning.
+        """
+        use_abs = _env_flag(os.environ.get("RDAGENT_DEDUP_USE_ABS"), default=True)
+        raw_threshold = os.environ.get("RDAGENT_DEDUP_THRESHOLD")
+        if raw_threshold is None:
+            raw_threshold = os.environ.get("QLIB_FACTOR_DEDUP_THRESHOLD", "0.75")
+        try:
+            threshold = float(raw_threshold)
+        except (TypeError, ValueError):
+            logger.warning(
+                f"invalid dedup threshold {raw_threshold!r}; falling back to 0.75"
+            )
+            threshold = 0.75
 
         concat_feature = pd.concat([SOTA_feature, new_feature], axis=1)
-        IC_max = (
-            concat_feature.groupby("datetime")
-            .parallel_apply(
-                lambda x: self.calculate_information_coefficient(x, SOTA_feature.shape[1], new_feature.shape[1])
-            )
-            .abs()
-            .mean()
+        ic_by_day = concat_feature.groupby("datetime").parallel_apply(
+            lambda x: self.calculate_information_coefficient(x, SOTA_feature.shape[1], new_feature.shape[1])
         )
+        if use_abs:
+            ic_by_day = ic_by_day.abs()
+        IC_max = ic_by_day.mean()
         IC_max.index = pd.MultiIndex.from_product([range(SOTA_feature.shape[1]), range(new_feature.shape[1])])
         IC_max = IC_max.unstack().max(axis=0)
         return new_feature.iloc[:, IC_max[IC_max < threshold].index]

@@ -34,6 +34,19 @@ M_IR = "1day.excess_return_with_cost.information_ratio"
 M_TURNOVER = "1day.turnover.mean"
 M_IC = "IC"
 
+def _env_flag_enabled(name: str, default: bool) -> bool:
+    """Read a boolean env toggle (`"0"/"false"/"no"/"off"` -> False)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
 SOTA_GATE_TURNOVER_CAP = 0.50
 SOTA_GATE_MDD_TOLERANCE = 0.02
 SOTA_GATE_MIN_IC = 0.005
@@ -138,6 +151,30 @@ def _call_feedback_llm_with_validation(
     and a bounded correction retry budget of ``1 + max_retries``.  Network/auth failures
     raised by the backend still propagate untouched instead of being mistaken for bad JSON.
     """
+    if not _env_flag_enabled("RDAGENT_FEEDBACK_STRICT_SCHEMA", default=True):
+        # Legacy/vanilla path: json_mode=True + lenient .get()-style defaults.
+        response = APIBackend().build_messages_and_create_chat_completion(
+            user_prompt=user_prompt,
+            system_prompt=system_prompt,
+            json_mode=True,
+            json_target_type=dict[str, str | bool | int],
+        )
+        try:
+            parsed = json.loads(response)
+        except (TypeError, ValueError):
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        fallback = {
+            "Observations": "No observations provided",
+            "Feedback for Hypothesis": "No feedback provided",
+            "New Hypothesis": "No new hypothesis provided",
+            "Reasoning": "No reasoning provided",
+        }
+        for key in required_keys:
+            parsed.setdefault(key, fallback.get(key, "no" if key == bool_key else ""))
+        return parsed
+
     attempts = 1 + max(0, int(max_retries))
     correction_suffix = ""
     last_error: Exception | None = None
@@ -235,7 +272,11 @@ def _get_finite(result: pd.Series, key: str) -> tuple[bool, float | None]:
 
 def evaluate_sota_gate(current_result, sota_result) -> tuple[bool, str]:
     """Fail-closed referee gate that blocks reward-hacking replacements of the SOTA result."""
-    if os.environ.get("QLIB_STRICT_SOTA_GATE", "true").strip().lower() != "true":
+    if "RDAGENT_ENABLE_SOTA_GATE" in os.environ:
+        gate_enabled = _env_flag_enabled("RDAGENT_ENABLE_SOTA_GATE", default=True)
+    else:
+        gate_enabled = os.environ.get("QLIB_STRICT_SOTA_GATE", "true").strip().lower() == "true"
+    if not gate_enabled:
         return True, "gate_disabled"
 
     cur = _to_metric_series(current_result)
@@ -400,7 +441,12 @@ def _extract_drawdown_event_context_impl(workspace_path, digest_path, max_events
 
 
 def extract_drawdown_event_context(workspace_path, digest_path=None, max_events: int = 5) -> str:
-    """Safe wrapper: any malformed input degrades to "" instead of breaking feedback."""
+    """Safe wrapper: any malformed input degrades to "" instead of breaking feedback.
+
+    `RDAGENT_ENABLE_DRAWDOWN_ATTR=0` disables the drawdown-window attribution (vanilla mode).
+    """
+    if not _env_flag_enabled("RDAGENT_ENABLE_DRAWDOWN_ATTR", default=True):
+        return ""
     try:
         return _extract_drawdown_event_context_impl(workspace_path, digest_path, max_events)
     except Exception:  # noqa: BLE001
@@ -435,18 +481,26 @@ class QlibFactorExperiment2Feedback(Experiment2Feedback):
         if dd_context:
             combined_result = f"{combined_result}\n\n{dd_context}" if combined_result else dd_context
 
+        # Prompt selection: default "ours" keeps the M3 risk-adjusted prompt; "vanilla"
+        # switches to the original reward-hacking-prone prompt for a fair A/B baseline.
+        prompt_key = (
+            "factor_feedback_generation_vanilla"
+            if os.environ.get("RDAGENT_FEEDBACK_PROMPT_MODE", "ours").strip().lower() == "vanilla"
+            else "factor_feedback_generation"
+        )
+
         # Generate the system prompt
         if isinstance(self.scen, QlibQuantScenario):
-            sys_prompt = T("scenarios.qlib.prompts:factor_feedback_generation.system").r(
+            sys_prompt = T(f"scenarios.qlib.prompts:{prompt_key}.system").r(
                 scenario=self.scen.get_scenario_all_desc(action="factor")
             )
         else:
-            sys_prompt = T("scenarios.qlib.prompts:factor_feedback_generation.system").r(
+            sys_prompt = T(f"scenarios.qlib.prompts:{prompt_key}.system").r(
                 scenario=self.scen.get_scenario_all_desc()
             )
 
         # Generate the user prompt
-        usr_prompt = T("scenarios.qlib.prompts:factor_feedback_generation.user").r(
+        usr_prompt = T(f"scenarios.qlib.prompts:{prompt_key}.user").r(
             hypothesis_text=hypothesis_text,
             task_details=tasks_factors,
             combined_result=combined_result,
