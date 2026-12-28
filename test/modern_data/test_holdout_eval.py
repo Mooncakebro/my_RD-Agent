@@ -424,3 +424,92 @@ def test_sota_parquet_rejects_insufficient_holdout_coverage(tmp_path: Path) -> N
         hl.validate_sota_parquet(
             single_day, "2025-07-01", "2026-12-24", allow_unverified_provenance=True, provider_uri=None
         )
+
+
+def test_resolve_effective_holdout_end_clamps_last_calendar_day(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    provider = tmp_path / "provider"
+    (provider / "calendars").mkdir(parents=True)
+    (provider / "calendars" / "day.txt").write_text(
+        "2025-07-01\n2025-07-02\n2025-07-03\n", encoding="utf-8"
+    )
+
+    eff, clamped = hl.resolve_effective_holdout_end(provider, "2025-07-01", "2025-07-03")
+    assert eff == "2025-07-02" and clamped is True
+    assert "WARNING" in capsys.readouterr().err
+
+    eff2, clamped2 = hl.resolve_effective_holdout_end(provider, "2025-07-01", "2025-12-31")
+    assert eff2 == "2025-07-02" and clamped2 is True
+
+    eff3, clamped3 = hl.resolve_effective_holdout_end(provider, "2025-07-01", "2025-07-01")
+    assert eff3 == "2025-07-01" and clamped3 is False
+
+    # clamped backend end < holdout_start -> ValueError
+    with pytest.raises(ValueError, match="holdout_start"):
+        hl.resolve_effective_holdout_end(provider, "2025-07-03", "2025-07-03")
+
+    # missing calendar file -> unchanged, not clamped
+    eff4, clamped4 = hl.resolve_effective_holdout_end(tmp_path / "no_provider", "2025-07-01", "2026-12-24")
+    assert eff4 == "2026-12-24" and clamped4 is False
+
+    # fewer than 2 trading days -> ValueError
+    tiny = tmp_path / "tiny"
+    (tiny / "calendars").mkdir(parents=True)
+    (tiny / "calendars" / "day.txt").write_text("2025-07-01\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="at least 2"):
+        hl.resolve_effective_holdout_end(tiny, "2025-07-01", "2025-07-01")
+
+
+def test_resolve_qlib_executables_discovers_explicit_dir_and_rejects_missing(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "rdagent4qlib" / "bin"
+    bin_dir.mkdir(parents=True)
+    qrun = bin_dir / "qrun"
+    py = bin_dir / "python"
+    qrun.write_text("#!/bin/sh\n", encoding="utf-8")
+    py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    got_qrun, got_py = hl.resolve_qlib_executables(bin_dir)
+    assert got_qrun == qrun and got_py == py
+
+    # missing dir
+    with pytest.raises(FileNotFoundError):
+        hl.resolve_qlib_executables(tmp_path / "not_exist")
+
+    # incomplete dir (qrun without python)
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "qrun").write_text("x", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        hl.resolve_qlib_executables(partial)
+
+
+def test_run_workspace_surfaces_stderr_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        hl, "resolve_qlib_executables", lambda qlib_bin_dir=None: (Path("/fake/qrun"), Path("/fake/python"))
+    )
+
+    def fake_run(cmd, cwd, env, capture_output, text, check):
+        assert check is False
+        return SimpleNamespace(
+            returncode=1,
+            stderr="FATAL_STDERR_MARKER: qlib exploded",
+            stdout="\n".join(f"line{i}" for i in range(60)),
+        )
+
+    monkeypatch.setattr(hl.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        hl._run_workspace(tmp_path / "ws", {"MLFLOW_ALLOW_FILE_STORE": "true"})
+
+    msg = str(exc_info.value)
+    assert "FATAL_STDERR_MARKER: qlib exploded" in msg
+    assert "returncode: 1" in msg
+    assert "line59" in msg  # stdout tail includes last lines
+    assert "line0" not in msg  # but not the whole stdout (last 40 lines only)
+    captured = capsys.readouterr()
+    assert "FATAL_STDERR_MARKER: qlib exploded" in captured.err

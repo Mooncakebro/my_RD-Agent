@@ -10,9 +10,11 @@ import sys
 
 from dotenv import load_dotenv
 
-load_dotenv(".env")
+load_dotenv(".env", override=True)
 # 1) Make sure it is at the beginning of the script so that it will load dotenv before initializing BaseSettings.
 # 2) The ".env" argument is necessary to make sure it loads `.env` from the current directory.
+# 3) `override=True` makes `.env` the single source of truth: values already present in the shell
+#    environment (e.g. a stale snapshot injected into a long-lived terminal) do not take precedence.
 
 import subprocess
 from importlib.resources import path as rpath

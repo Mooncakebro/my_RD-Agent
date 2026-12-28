@@ -96,6 +96,54 @@ def validate_holdout_split(
         raise ValueError(f"holdout_start must be <= holdout_end: {hs} vs {he}")
 
 
+def resolve_effective_holdout_end(
+    provider_uri: str | Path | None, holdout_start: str, holdout_end: str
+) -> tuple[str, bool]:
+    """Clamp holdout_end to the second-to-last qlib trading day to avoid end-of-calendar OOB.
+
+    Qlib's TopkDropoutStrategy indexes `calendar[idx + 1]`, so backtesting on the final
+    calendar day raises IndexError.  When the calendar file is absent (pure synthetic
+    dry-run), return (holdout_end, False) unchanged.
+    """
+    if provider_uri is None:
+        return holdout_end, False
+    cal_path = Path(provider_uri).expanduser() / "calendars" / "day.txt"
+    if not cal_path.exists():
+        return holdout_end, False
+    dates: list[dt.date] = []
+    for line in cal_path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            dates.append(dt.date.fromisoformat(text[:10]))
+        except ValueError:
+            continue
+    dates = sorted(set(dates))
+    if len(dates) < 2:
+        raise ValueError(f"holdout calendar {cal_path} needs at least 2 trading days, got {len(dates)}")
+    last_day, prev_day = dates[-1], dates[-2]
+    requested_end = dt.date.fromisoformat(str(holdout_end))
+    start_day = dt.date.fromisoformat(str(holdout_start))
+    clamped = False
+    effective = requested_end
+    if requested_end >= last_day:
+        effective = prev_day
+        clamped = True
+        print(
+            f"WARNING: holdout_end {requested_end} >= last calendar day {last_day}; "
+            f"auto-clamping effective_holdout_end to {prev_day} (shifted back 1 trading day) "
+            "to avoid qlib TopkDropoutStrategy calendar[idx+1] IndexError.",
+            file=sys.stderr,
+        )
+    if start_day > effective:
+        raise ValueError(
+            f"holdout_start {start_day} is after effective_holdout_end {effective} "
+            f"(requested holdout_end {requested_end})"
+        )
+    return effective.isoformat(), clamped
+
+
 def build_holdout_env(args: argparse.Namespace, is_sota: bool, workspace_dir: Path | None = None) -> dict:
     """Build the qrun env dict for baseline / SOTA (identical protocol, no leakage).
 
@@ -410,18 +458,74 @@ def _prepare_workspace(workspace: Path, template: Path, env: dict, sota_parquet:
     return conf_path
 
 
-def _run_workspace(workspace: Path, env: dict) -> dict:
+def resolve_qlib_executables(qlib_bin_dir: str | Path | None = None) -> tuple[Path, Path]:
+    """Locate a matched (qrun, python) pair from the rdagent4qlib conda environment."""
+    candidates: list[Path] = []
+    if qlib_bin_dir is not None:
+        explicit = Path(qlib_bin_dir).expanduser()
+        qrun, py = explicit / "qrun", explicit / "python"
+        if qrun.exists() and py.exists():
+            return qrun, py
+        raise FileNotFoundError(
+            f"--qlib-bin-dir {explicit} must contain both 'qrun' and 'python' executables"
+        )
+
+    which_qrun = shutil.which("qrun")
+    if which_qrun:
+        candidates.append(Path(which_qrun).resolve().parent)
+
+    try:
+        sys_exe = Path(sys.executable).resolve()
+        candidates.append(sys_exe.parents[2] / "rdagent4qlib" / "bin")
+    except Exception:  # noqa: BLE001
+        pass
+    candidates.append(Path("~/anaconda3/envs/rdagent4qlib/bin").expanduser())
+    candidates.append(Path("~/miniconda3/envs/rdagent4qlib/bin").expanduser())
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        qrun, py = cand / "qrun", cand / "python"
+        if qrun.exists() and py.exists():
+            return qrun, py
+
+    raise FileNotFoundError(
+        "could not locate a matched 'qrun' + 'python' pair in the rdagent4qlib environment; "
+        "pass --qlib-bin-dir <path-to-rdagent4qlib/bin> explicitly"
+    )
+
+
+def _run_subprocess_with_diagnostics(cmd: list[str], workspace: Path, env: dict) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd, cwd=str(workspace), env=env, capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        stderr_text = proc.stderr or ""
+        stdout_text = proc.stdout or ""
+        stdout_tail = "\n".join(stdout_text.splitlines()[-40:])
+        message = (
+            f"command failed: {cmd}\n"
+            f"cwd: {workspace}\n"
+            f"returncode: {proc.returncode}\n"
+            f"--- stderr ---\n{stderr_text}\n"
+            f"--- stdout (last 40 lines) ---\n{stdout_tail}"
+        )
+        print(message, file=sys.stderr)
+        raise RuntimeError(message)
+    return proc
+
+
+def _run_workspace(workspace: Path, env: dict, qlib_bin_dir: str | Path | None = None) -> dict:
+    qrun_path, python_path = resolve_qlib_executables(qlib_bin_dir)
     full_env = {**__import__("os").environ, **{k: str(v) for k, v in env.items()}}
-    py = sys.executable or "python"
-    subprocess.run(
-        ["qrun", "conf.yaml"], cwd=str(workspace), env=full_env, check=True, capture_output=True, text=True
-    )
-    subprocess.run(
-        [py, "read_exp_res.py"], cwd=str(workspace), env=full_env, check=True, capture_output=True, text=True
-    )
+    _run_subprocess_with_diagnostics([str(qrun_path), "conf.yaml"], Path(workspace), full_env)
+    _run_subprocess_with_diagnostics([str(python_path), "read_exp_res.py"], Path(workspace), full_env)
     import pandas as pd
 
-    csv_path = workspace / "qlib_res.csv"
+    csv_path = Path(workspace) / "qlib_res.csv"
     if not csv_path.exists():
         raise RuntimeError(f"missing {csv_path}")
     series = pd.read_csv(csv_path, index_col=0).iloc[:, 0]
@@ -468,6 +572,7 @@ def build_comparison_report(
         "# Locked Holdout Blind Evaluation Report",
         "",
         f"- holdout window: `{meta.get('holdout_start')} ~ {meta.get('holdout_end')}`",
+        f"- requested holdout end: `{meta.get('requested_holdout_end', meta.get('holdout_end'))}` / effective: `{meta.get('effective_holdout_end', meta.get('holdout_end'))}`",
         f"- train window: `{meta.get('train_start')} ~ {meta.get('train_end')}`",
         f"- valid window: `{meta.get('valid_start')} ~ {meta.get('valid_end')}`",
         f"- provider_uri: `{meta.get('provider_uri')}`",
@@ -569,6 +674,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--topk", type=int, default=50)
     p.add_argument("--n-drop", type=int, default=5)
     p.add_argument("--output-dir", default="git_ignore_folder/holdout_eval_report")
+    p.add_argument("--qlib-bin-dir", default=None, help="path to rdagent4qlib/bin containing qrun and python")
     p.add_argument("--dry-run", action="store_true", help="render + validate configs only; never runs qrun")
     p.add_argument(
         "--allow-unverified-sota-parquet",
@@ -589,6 +695,12 @@ def main(argv: list[str] | None = None) -> int:
         if not listed:
             print("no combined_factors_df.parquet found")
         return 0
+
+    requested_holdout_end = args.holdout_end
+    effective_holdout_end, end_clamped = resolve_effective_holdout_end(
+        args.provider_uri, args.holdout_start, args.holdout_end
+    )
+    args.holdout_end = effective_holdout_end
 
     validate_holdout_split(
         args.train_start, args.train_end, args.valid_start, args.valid_end,
@@ -625,6 +737,9 @@ def main(argv: list[str] | None = None) -> int:
         "valid_end": args.valid_end,
         "holdout_start": args.holdout_start,
         "holdout_end": args.holdout_end,
+        "requested_holdout_end": requested_holdout_end,
+        "effective_holdout_end": args.holdout_end,
+        "holdout_end_clamped": bool(end_clamped),
         "provider_uri": args.provider_uri,
         "topk": args.topk,
         "n_drop": args.n_drop,
@@ -642,6 +757,8 @@ def main(argv: list[str] | None = None) -> int:
             "env_sota": {k: str(v) for k, v in env_sota.items()},
             "mlflow_tracking_uri_baseline": env_base["MLFLOW_TRACKING_URI"],
             "mlflow_tracking_uri_sota": env_sota["MLFLOW_TRACKING_URI"],
+            "requested_holdout_end": requested_holdout_end,
+            "effective_holdout_end": args.holdout_end,
             "sota_validation": sota_validation,
             "workspaces": {
                 "baseline": str(wb),
@@ -652,8 +769,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": True, "output_dir": str(out_dir), "meta": meta}, ensure_ascii=False))
         return 0
 
-    base_metrics = _run_workspace(wb, env_base)
-    sota_metrics = _run_workspace(ws, env_sota) if sota_path is not None else None
+    base_metrics = _run_workspace(wb, env_base, qlib_bin_dir=args.qlib_bin_dir)
+    sota_metrics = (
+        _run_workspace(ws, env_sota, qlib_bin_dir=args.qlib_bin_dir) if sota_path is not None else None
+    )
     markdown, summary = build_comparison_report(base_metrics, sota_metrics, meta)
     (out_dir / "holdout_report.md").write_text(markdown, encoding="utf-8")
     (out_dir / "holdout_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

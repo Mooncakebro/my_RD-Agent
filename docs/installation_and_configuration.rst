@@ -510,7 +510,8 @@ Configuration List
 Loading Configuration
 ---------------------
 
-For users' convenience, we provide a CLI interface called `rdagent`, which automatically runs `load_dotenv()` to load environment variables from the `.env` file.
+For users' convenience, we provide a CLI interface called `rdagent`, which automatically runs `load_dotenv(".env", override=True)` to load environment variables from the `.env` file.
+Values in `.env` take precedence over variables already exported in your shell, so `.env` is the single source of truth when using the `rdagent` CLI (remember to `unset` or update any conflicting shell variables if you run other scripts directly).
 However, this feature is not enabled by default for other scripts. We recommend users load the environment with the following steps:
 
 
